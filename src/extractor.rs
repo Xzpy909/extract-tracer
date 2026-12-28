@@ -2,7 +2,7 @@ use crate::names::{folded, is_safe_target, joined, numbered, parts};
 use crate::{
     Details, Existing, ExtractHandler, ExtractOptions, ExtractReport, Item, Kind, SkipReason,
 };
-use crate::{details, parallel};
+use crate::{details, names, parallel};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
@@ -39,6 +39,11 @@ pub struct Extractor<T, E> {
     renamed: HashSet<String>,
     /// The first spelling of each path that is there now, by its `folded` form.
     spellings: HashMap<String, Parts>,
+    /// The paths that are not those in the archive, because Windows does not allow them, and what
+    /// they are in the archive.
+    changed: HashMap<String, String>,
+    /// Whether names have to be possible on Windows. Tests change this.
+    windows: bool,
     /// Makes a link. Tests replace it, as not every system can refuse to.
     symlink: fn(&str, &Path) -> io::Result<()>,
     /// Links and copies to make at the end, with their number to keep their order.
@@ -134,6 +139,8 @@ impl<T: Item, E: From<io::Error> + Send> Extractor<T, E> {
             written: HashMap::new(),
             renamed: HashSet::new(),
             spellings: HashMap::new(),
+            changed: HashMap::new(),
+            windows: cfg!(windows),
             symlink,
             links: HashMap::new(),
             link_count: 0,
@@ -337,6 +344,28 @@ impl<T: Item, E: From<io::Error> + Send> Extractor<T, E> {
         Err(already_exists(&self.path(&parts)).into())
     }
 
+    /// Whether no other entry has these names. Two paths can only become the same if one of them
+    /// had to be changed.
+    fn is_own_name(&mut self, entry: &T, parts: &[String]) -> bool {
+        if entry.kind() == Kind::Directory {
+            // Folders can be shared.
+            return true;
+        }
+        let path = joined(parts);
+        let Some(original) = names::parts(entry.path(), false).map(|p| joined(&p)) else {
+            return false;
+        };
+        match self.changed.get(&path) {
+            Some(other) => *other == original,
+            None if path == original => true,
+            None if self.written.contains_key(&path) || self.links.contains_key(parts) => false,
+            None => {
+                self.changed.insert(path, original);
+                true
+            }
+        }
+    }
+
     fn any_entry(
         &mut self,
         entry: &T,
@@ -346,10 +375,14 @@ impl<T: Item, E: From<io::Error> + Send> Extractor<T, E> {
         if self.is_stopped() {
             return Err(Step::Stopped);
         }
-        let Some(parts) = parts(entry.path(), cfg!(windows)) else {
+        let Some(parts) = parts(entry.path(), self.windows) else {
             self.skip(entry, SkipReason::UnsafePath);
             return Ok(());
         };
+        if self.windows && !self.is_own_name(entry, &parts) {
+            self.skip(entry, SkipReason::NameTaken);
+            return Ok(());
+        }
         let kind = entry.kind();
         let Some((_, parents)) = parts.split_last() else {
             // This is the folder itself.
@@ -441,7 +474,8 @@ impl<T: Item, E: From<io::Error> + Send> Extractor<T, E> {
 
         let mut size = start.len() as u64;
         let stop = self.options.stop.clone();
-        let file = write_file(&place, &entry.details(), |file| {
+        let mark = self.options.mark.clone();
+        let file = write_file(&place, &entry.details(), mark.as_deref(), true, |file| {
             file.write_all(&start)?;
             start.truncate(PIECE);
             loop {
@@ -505,8 +539,12 @@ impl<T: Item, E: From<io::Error> + Send> Extractor<T, E> {
     fn write_pending(&mut self) -> Result<(), Step<E>> {
         self.pending_size = 0;
         let files = std::mem::take(&mut self.pending);
+        let mark = self.options.mark.as_deref();
         let results = parallel::map(&files, |f| {
-            write_file(&f.place, &f.entry.details(), |file| file.write_all(&f.data)).map(drop)
+            write_file(&f.place, &f.entry.details(), mark, false, |file| {
+                file.write_all(&f.data)
+            })
+            .map(drop)
         });
         let mut first = Ok(());
         for (f, result) in files.into_iter().zip(results) {
@@ -597,14 +635,14 @@ impl<T: Item, E: From<io::Error> + Send> Extractor<T, E> {
         let is_symlink = entry.kind() == Kind::Symlink;
         let mut from = PathBuf::new();
         if is_symlink {
-            if !is_safe_target(target, parts.len() - 1, cfg!(windows)) {
+            if !is_safe_target(target, parts.len() - 1, self.windows) {
                 self.skip(entry, SkipReason::UnsafeLink);
                 return Ok(());
             }
         } else {
             // Only files that were just written can get another name.
             self.write_pending()?;
-            let original = self::parts(target, cfg!(windows)).filter(|t| *t != parts);
+            let original = self::parts(target, self.windows).filter(|t| *t != parts);
             let place = original.and_then(|t| {
                 let place = self.written.get(&joined(&t))?;
                 Some(self.path(place.as_ref().unwrap_or(&t)))
@@ -684,7 +722,8 @@ impl<T: Item, E: From<io::Error> + Send> Extractor<T, E> {
         let mut buf = vec![0; PIECE];
         let mut size = 0;
         let stop = self.options.stop.clone();
-        write_file(&place, &entry.details(), |file| {
+        let mark = self.options.mark.clone();
+        write_file(&place, &entry.details(), mark.as_deref(), true, |file| {
             loop {
                 let n = fill(data, &mut buf)?;
                 file.write_all(&buf[..n])?;
@@ -737,20 +776,30 @@ impl Read for Exact {
     }
 }
 
-/// Makes a file with the data that `write` writes to it. If that fails, nothing has changed.
+/// Makes a file with the data that `write` writes to it. If that fails, nothing has changed. A
+/// large one only gets its name when it is complete, as the program could end before that.
 fn write_file<E: From<io::Error>>(
     place: &Place,
     details: &Details,
+    mark: Option<&[u8]>,
+    is_large: bool,
     write: impl FnOnce(&mut File) -> Result<(), E>,
 ) -> Result<File, E> {
     let (mut file, path) = if place.is_used {
         details::beside(&place.path, |p| details::new_file(p, details))?
+    } else if is_large {
+        details::new_part(&place.path, details)?
     } else {
         (details::new_file(&place.path, details)?, place.path.clone())
     };
     let result = write(&mut file).and_then(|()| {
+        if let Some(mark) = mark {
+            details::mark(&path, mark);
+        }
         if place.is_used {
             details::replace(&path, &place.path)?;
+        } else if is_large {
+            details::put(&path, &place.path)?;
         }
         // This can make it read-only, so it has to be last.
         details::set(&file, details);

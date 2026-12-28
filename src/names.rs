@@ -3,19 +3,20 @@
 /// Folders in folders beyond this are not worth the memory that a hostile archive could use up.
 const MAX_DEPTH: usize = 1000;
 
-/// Splits a path from an archive into its parts. Returns None if it could lead out of the folder,
-/// or is not possible on this system.
+/// Splits a path from an archive into its parts. Returns None if it could lead out of the folder.
+/// Names that are not possible on Windows get similar ones there.
 pub(crate) fn parts(path: &str, windows: bool) -> Option<Vec<String>> {
     let mut parts = Vec::new();
     // As in other programs, paths from the root are taken as if they started in the folder.
     for part in path.split('/').filter(|p| !matches!(*p, "" | ".")) {
-        if part == ".." || part.contains('\0') || (windows && !is_windows_name(part)) {
+        if part == ".." || part.contains('\0') || parts.len() == MAX_DEPTH {
             return None;
         }
-        if parts.len() == MAX_DEPTH {
-            return None;
-        }
-        parts.push(part.to_owned());
+        parts.push(if windows && !is_windows_name(part) {
+            windows_name(part)
+        } else {
+            part.to_owned()
+        });
     }
     Some(parts)
 }
@@ -53,6 +54,37 @@ fn is_windows_name(name: &str) -> bool {
         && !name.ends_with(['.', ' '])
         && !RESERVED.contains(&stem.as_str())
         && !is_numbered
+}
+
+/// The most similar name that Windows can have. The characters that it does not allow have wide
+/// forms, which look nearly the same and keep different names different.
+fn windows_name(name: &str) -> String {
+    let wide = |c: char| match c {
+        '<' => '＜',
+        '>' => '＞',
+        ':' => '：',
+        '"' => '＂',
+        '|' => '｜',
+        '?' => '？',
+        '*' => '＊',
+        '\\' => '＼',
+        // There are pictures of these.
+        c if c < ' ' => char::from_u32(0x2400 + c as u32).unwrap_or('_'),
+        c => c,
+    };
+    let mut new: String = name.chars().map(wide).collect();
+    // Windows leaves these out at the end.
+    match new.pop() {
+        Some('.') => new.push('．'),
+        Some(' ') => new.push('\u{3000}'),
+        Some(c) => new.push(c),
+        None => {}
+    }
+    if !is_windows_name(&new) {
+        // Only the names of devices are left.
+        new.insert(0, '_');
+    }
+    new
 }
 
 /// Whether a link in a folder of this depth stays inside the main folder.
@@ -103,11 +135,24 @@ mod tests {
         for p in ["..", "a/../../b", "a/..", "a\0b", &deep] {
             assert_eq!(ok(p, false), None);
         }
-        for p in [
-            "C:/x", "a\\..\\b", "x:stream", "nul", "Con.txt", "a. ", "COM1", "lpt².x",
+        for (p, new) in [
+            ("C:/x", "C：|x"),
+            ("a\\..\\b", "a＼..＼b"),
+            ("x:stream", "x：stream"),
+            ("nul", "_nul"),
+            ("Con.txt", "_Con.txt"),
+            ("a. ", "a.\u{3000}"),
+            ("...", "..．"),
+            (".. ", "..\u{3000}"),
+            ("con ", "_con\u{3000}"),
+            ("con.", "con．"),
+            ("COM1", "_COM1"),
+            ("lpt².x", "_lpt².x"),
+            ("what?\n", "what？␊"),
         ] {
-            assert!(ok(p, false).is_some());
-            assert_eq!(ok(p, true), None, "{p}");
+            assert_eq!(ok(p, false).unwrap(), p.replace('/', "|"));
+            assert_eq!(ok(p, true).as_deref(), Some(new));
+            assert!(new.split('|').all(is_windows_name), "{new}");
         }
         assert!(ok("Moonforge/com.txt", true).is_some());
     }

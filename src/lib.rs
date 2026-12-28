@@ -112,6 +112,10 @@ pub struct ExtractOptions {
     pub keep_going: bool,
     /// Can stop it.
     pub stop: Stop,
+    /// The mark that Windows gave to the archive because it is a download, which is what its stream
+    /// `Zone.Identifier` contains. All files get it too, so that Windows warns before it runs one
+    /// of them. Other systems ignore this.
+    pub mark: Option<Arc<[u8]>>,
 }
 
 impl ExtractOptions {
@@ -139,6 +143,12 @@ impl ExtractOptions {
     /// Sets [`stop`](Self::stop).
     pub fn stop(mut self, stop: Stop) -> Self {
         self.stop = stop;
+        self
+    }
+
+    /// Sets [`mark`](Self::mark).
+    pub fn mark(mut self, mark: Option<Arc<[u8]>>) -> Self {
+        self.mark = mark;
         self
     }
 }
@@ -174,7 +184,7 @@ impl<T, F: FnMut(&T) -> bool> ExtractHandler<T> for F {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum SkipReason {
-    /// The name could lead out of the folder, or is not possible on this system.
+    /// The name could lead out of the folder.
     UnsafePath,
     /// The link points out of the folder.
     UnsafeLink,
@@ -182,8 +192,8 @@ pub enum SkipReason {
     MissingTarget,
     /// Something is there already, and [`Existing::Skip`] was chosen.
     Exists,
-    /// Another entry of the archive has this name, apart from upper and lower case, and this system
-    /// does not tell them apart.
+    /// Another entry of the archive has this name on this system, for example because it does not
+    /// tell upper and lower case apart.
     NameTaken,
     /// The system does not allow making links here.
     LinkRefused,
@@ -202,7 +212,7 @@ impl fmt::Display for SkipReason {
             SkipReason::UnsafeLink => "the link points out of the folder",
             SkipReason::MissingTarget => "the file that it refers to was not unpacked",
             SkipReason::Exists => "it exists already",
-            SkipReason::NameTaken => "another entry has this name, apart from upper and lower case",
+            SkipReason::NameTaken => "another entry has the same name on this system",
             SkipReason::LinkRefused => "the system does not allow links here",
             SkipReason::InvalidName => "the name is not valid text",
             SkipReason::NotAFile => "it is not a file, a folder or a link",
