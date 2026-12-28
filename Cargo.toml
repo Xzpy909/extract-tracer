@@ -1,0 +1,15 @@
+[package]
+name = "extract-tracer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Writes the files of an archive to a folder, without ever writing outside of it"
+repository = "https://github.com/Xzpy909/extract-tracer"
+readme = "README.md"
+publish = false
+
+[dependencies]
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
