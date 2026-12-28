@@ -591,3 +591,97 @@ fn links_that_are_refused() {
     assert_eq!(folder.read("old"), "mine");
     assert_eq!(folder.names(), ["b", "old"]);
 }
+
+/// Looks at the folder while a file is written.
+struct Looks<'a>(&'a Folder, Vec<Vec<String>>);
+
+impl ExtractHandler<Entry> for Looks<'_> {
+    fn progress(&mut self, _: &Entry, _: u64) {
+        self.1.push(self.0.names());
+    }
+}
+
+#[test]
+fn large_files_get_their_name_at_the_end() {
+    let folder = Folder::new("part");
+    let mut looks = Looks(&folder, Vec::new());
+    let x = Extractor::new(folder.out(), &options()).unwrap();
+    let report = run(x, &[file("large", large())], &mut looks).unwrap();
+    assert!(report.is_complete());
+    let seen: HashSet<_> = looks.1.into_iter().flatten().collect();
+    assert_eq!(seen, HashSet::from(["large.part".to_owned()]));
+    assert_eq!(folder.names(), ["large"]);
+    assert_eq!(fs::read(folder.out().join("large")).unwrap(), large());
+
+    // What has the name of the unfinished file stays.
+    let folder = Folder::new("part-taken");
+    fs::write(folder.out().join("large.part"), "mine").unwrap();
+    let report = extract(&folder.out(), &options(), &[file("large", large())]).unwrap();
+    assert!(report.is_complete());
+    assert_eq!(folder.names(), ["large", "large.part"]);
+    assert_eq!(folder.read("large.part"), "mine");
+}
+
+#[test]
+fn names_that_windows_does_not_allow() {
+    let folder = Folder::new("windows-names");
+    let mut x = Extractor::new(folder.out(), &options()).unwrap();
+    x.windows = true;
+    let entries = [
+        file("Track 1: Harbor", "1"),
+        file("what?", "2"),
+        file("con.txt", "3"),
+        // This is what the one before is called now.
+        file("_con.txt", "4"),
+        file("_nul", "5"),
+        file("nul", "6"),
+        // The same path again is still the same file.
+        file("what?", "7"),
+        entry("other", Kind::HardLink, "what?", b""),
+        file("../x", "8"),
+    ];
+    let report = run(x, &entries, &mut |_: &Entry| true).unwrap();
+    folder.check();
+    assert_eq!(
+        report.skipped,
+        [
+            ("_con.txt".to_owned(), SkipReason::NameTaken),
+            ("nul".to_owned(), SkipReason::NameTaken),
+            ("../x".to_owned(), SkipReason::UnsafePath),
+        ]
+    );
+    let names = ["Track 1： Harbor", "_con.txt", "_nul", "other", "what？"];
+    assert_eq!(folder.names(), names);
+    for (name, data) in names.iter().zip(["1", "3", "5", "7", "7"]) {
+        assert_eq!(folder.read(name), data);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn files_get_the_mark_of_the_archive() {
+    let folder = Folder::new("mark");
+    let mark = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+    let details = Details {
+        modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)),
+        read_only: true,
+        ..Details::default()
+    };
+    let small = Entry {
+        details,
+        ..file("small", "1")
+    };
+    let options = options().mark(Some(mark[..].into()));
+    let report = extract(&folder.out(), &options, &[small, file("large", large())]).unwrap();
+    assert!(report.is_complete());
+    for name in ["small", "large"] {
+        let stream = folder.out().join(format!("{name}:Zone.Identifier"));
+        assert_eq!(fs::read(stream).unwrap(), mark);
+    }
+    let small = fs::metadata(folder.out().join("small")).unwrap();
+    assert_eq!(small.modified().ok(), details.modified);
+    let mut permissions = small.permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    fs::set_permissions(folder.out().join("small"), permissions).unwrap();
+}

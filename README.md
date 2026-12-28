@@ -17,6 +17,10 @@ Programs use it through those two, and do not need it directly.
   both. It can decide for all of them, or for each one.
 - It can go on after a damaged file, and lists all of them at the end.
 - It tells how far it is, and can be stopped at any time. Files that are not complete are removed.
+  A large file is called `.part` until it is complete, in case the program ends before that.
+- Names that Windows does not allow get a similar one there: `Track 1: Harbor` becomes
+  `Track 1： Harbor`.
+- Can give all files the mark that Windows gives to downloads, so that it still warns about them.
 - Names that Windows or macOS cannot tell apart, such as `Readme` and `README`, do not replace each
   other. If links are not allowed, the rest is still unpacked.
 - Small files are written several at a time, because making a file takes long on Windows.

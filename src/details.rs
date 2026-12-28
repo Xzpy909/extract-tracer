@@ -131,6 +131,40 @@ fn folder_attributes(path: &Path, details: &Details) -> io::Result<fs::Permissio
     Ok(permissions)
 }
 
+/// Makes a file for data that belongs to `path` later. Its name shows that it is not complete, if
+/// the program cannot remove it any more.
+pub(crate) fn new_part(path: &Path, details: &Details) -> io::Result<(File, PathBuf)> {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".part");
+    let part = path.with_file_name(name);
+    match new_file(&part, details) {
+        Ok(file) => Ok((file, part)),
+        // The name can be taken, or too long.
+        Err(_) => beside(path, |p| new_file(p, details)),
+    }
+}
+
+/// Gives a finished file its name, if nothing has it.
+pub(crate) fn put(new: &Path, path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(new, path),
+        Err(e) => Err(e),
+        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+    }
+}
+
+/// Adds the mark that Windows gives to downloads. Not every file system can have it.
+#[cfg(windows)]
+pub(crate) fn mark(path: &Path, mark: &[u8]) {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    let _ = fs::write(stream, mark);
+}
+
+/// Other systems have no such mark.
+#[cfg(not(windows))]
+pub(crate) fn mark(_: &Path, _: &[u8]) {}
+
 /// Puts a finished file or link in the place of an old one, which is lost only if this works.
 pub(crate) fn replace(new: &Path, old: &Path) -> io::Result<()> {
     // Windows does not replace files that are read-only.
